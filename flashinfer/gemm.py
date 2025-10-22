@@ -1689,6 +1689,60 @@ def mm_fp8(
     return out
 
 
+def _get_available_mm_fp4_backends(
+    device: torch.device,
+    out_dtype: torch.dtype,
+    use_8x4_sf_layout: bool,
+    use_nvfp4: bool,
+) -> List[str]:
+    """
+    Get list of all available backends for the given parameters.
+    
+    Returns a list of backend names that support the given configuration,
+    ordered by priority (for backend selection).
+    
+    Backend constraints:
+    - CUDNN: supports SM 100/103/110/120, no 8x4 layout, supports both nvfp4/mxfp4
+             (SM120+mxfp4 requires cuDNN >= 9.14.0)
+    - TRTLLM: supports SM 100/103/120, supports 8x4 layout, nvfp4 only, bf16 only
+    - CUTLASS: supports SM 100/103/120, no 8x4 layout, nvfp4 only
+    """
+    major, minor = get_compute_capability(device)
+    cc = major * 10 + minor
+    
+    backends = []
+    
+    # CUDNN
+    if not use_8x4_sf_layout:
+        if use_nvfp4:
+            if cc in [100, 103, 110, 120]:
+                if CUDNN_AVAILABLE:
+                    backends.append("cudnn")
+        else:  # mxfp4
+            if cc in [100, 103, 110, 120]:
+                if CUDNN_AVAILABLE:
+                    if cc == 120:
+                        try:
+                            if cudnn.backend_version() >= 91400:
+                                backends.append("cudnn")
+                        except:
+                            pass
+                    else:
+                        backends.append("cudnn")
+    
+    # TRTLLM
+    if use_nvfp4 and out_dtype == torch.bfloat16:
+        if cc in [100, 103, 120]:
+            backends.append("trtllm")
+    
+    # CUTLASS
+    if use_nvfp4 and not use_8x4_sf_layout:
+        if cc in [100, 103, 120]:
+            backends.append("cutlass")
+    
+    return backends
+
+
 def _check_mm_fp4_problem_size(
     a: torch.Tensor,
     b: torch.Tensor,
@@ -1761,7 +1815,7 @@ def _cudnn_gemm_fp4_requirement(
     out: Optional[torch.Tensor] = None,
     block_size: int = 16,
     use_8x4_sf_layout: bool = False,
-    backend: Literal["cudnn", "trtllm", "cutlass"] = "cudnn",
+    backend: Literal["cudnn", "trtllm", "cutlass", "auto"] = "cudnn",
     use_nvfp4: bool = True,
 ):
     if (
@@ -1819,7 +1873,7 @@ def _trtllm_gemm_fp4_requirement(
     out: Optional[torch.Tensor] = None,
     block_size: int = 16,
     use_8x4_sf_layout: bool = False,
-    backend: Literal["cudnn", "trtllm", "cutlass"] = "cudnn",
+    backend: Literal["cudnn", "trtllm", "cutlass", "auto"] = "cudnn",
     use_nvfp4: bool = True,
 ):
     if out_dtype != torch.bfloat16:
@@ -1841,7 +1895,7 @@ def _cutlass_gemm_fp4_requirement(
     out: Optional[torch.Tensor] = None,
     block_size: int = 16,
     use_8x4_sf_layout: bool = False,
-    backend: Literal["cudnn", "trtllm", "cutlass"] = "cudnn",
+    backend: Literal["cudnn", "trtllm", "cutlass", "auto"] = "cudnn",
     use_nvfp4: bool = True,
 ):
     return True
@@ -1865,7 +1919,7 @@ def mm_fp4(
     out: Optional[torch.Tensor] = None,
     block_size: int = 16,
     use_8x4_sf_layout: bool = False,
-    backend: Literal["cudnn", "trtllm", "cutlass"] = "cudnn",
+    backend: Literal["cudnn", "trtllm", "cutlass", "auto"] = "auto",
     use_nvfp4: bool = True,
 ) -> torch.Tensor:
     r"""MM FP4
@@ -1899,16 +1953,21 @@ def mm_fp4(
     use_8x4_sf_layout: bool
         Whether to use 8x4 scale factor layout or 128x4 scale factor layout, defaults to False.
 
-    backend: Literal["cudnn", "trtllm", "cutlass"]
-        Backend to use, defaults to "cudnn".
+    backend: Literal["cudnn", "trtllm", "cutlass", "auto"]
+        Backend to use, defaults to "auto".
+        - "auto": automatically selects backend based on constraints (priority: cudnn > trtllm > cutlass)
+        - "cudnn": cuDNN backend
+        - "trtllm": TensorRT-LLM backend (required for 8x4 layout)
+        - "cutlass": CUTLASS backend
 
     use_nvfp4: bool
-        Whether to use nvfp4 quantization or mxfp4 quantization, defaults to False.
+        Whether to use nvfp4 quantization or mxfp4 quantization, defaults to True.
 
     Notes
     -----
     When cudnn/cutlass backend is used, both a and b should quantized with nvfp4_quantize using the 128x4 scale factor layout and do_shuffle=False.
     When trtllm backend is used, b must be quantized with 128x4 layout and `do_shuffle=True`. a can be quantized with either 128x4 or 8x4 layout (controlled by `use_8x4_sf_layout`) and `do_shuffle=False`.
+    When backend="auto", a log message will indicate which backend was selected.
 
     Returns
     -------
@@ -1929,6 +1988,21 @@ def mm_fp4(
     >>> out.shape
     torch.Size([48, 256])
     """
+    # Handle auto backend selection
+    if backend == "auto":
+        available_backends = _get_available_mm_fp4_backends(
+            device=a.device,
+            out_dtype=out_dtype,
+            use_8x4_sf_layout=use_8x4_sf_layout,
+            use_nvfp4=use_nvfp4,
+        )
+        if len(available_backends) == 0:
+            raise ValueError(
+                f"No backend available for the given parameters on device {a.device}"
+            )
+        backend = available_backends[0]  # Select by priority
+        import logging
+        logging.info(f"mm_fp4: auto-selected backend '{backend}'")
 
     # allocate the output tensor if not provided
     if out is None:

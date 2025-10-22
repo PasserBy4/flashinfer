@@ -990,7 +990,7 @@ def backend_requirement(
             # It prevents the performance overhead of checking.
             skip_check = kwargs.pop("skip_check", False)
 
-            if not skip_check:
+            if not skip_check and backend != "auto":
                 capability = None
                 # Find the first tensor argument.
                 # Assume all tensors are on the same device/capability.
